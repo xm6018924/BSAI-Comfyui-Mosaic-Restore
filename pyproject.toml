@@ -1,0 +1,27 @@
+[project]
+name = "bsai-comfyui-mosaic-restore"
+version = "0.1.0"
+description = "ComfyUI nodes for mosaic (pixelation) region detection, local super-resolution reconstruction and feathered paste-back, leaving every pixel outside the mosaic untouched."
+authors = [{ name = "BSAI", email = "xm6018924@users.noreply.github.com" }]
+license = "MIT"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "torch",
+    "Pillow",
+]
+
+[project.optional-dependencies]
+morph = ["scipy"]
+
+[project.urls]
+Repository = "https://github.com/xm6018924/BSAI-Comfyui-Mosaic-Restore"
+"Bug Tracker" = "https://github.com/xm6018924/BSAI-Comfyui-Mosaic-Restore/issues"
+
+[tool.comfy]
+PublisherId = "bsai"
+DisplayName = "BSAI-Comfyui-Mosaic-Restore"
+Icon = "https://raw.githubusercontent.com/xm6018924/BSAI-Comfyui-Mosaic-Restore/main/examples/icon.png"
+BannerUrl = "https://raw.githubusercontent.com/xm6018924/BSAI-Comfyui-Mosaic-Restore/main/examples/demo_zoom.jpg"
+requires-comfyui = ">=0.3.0"
