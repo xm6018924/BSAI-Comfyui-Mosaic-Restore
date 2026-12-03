@@ -69,6 +69,17 @@ def main() -> int:
                                              512, 0.5, 0.15, 1.0, 6, 64, 8, 8, "", None, None)
     print("restore:", out.shape, m2.shape, info2.replace("\n", " | "))
     assert out.shape == images.shape
+
+    # flux3 引擎：没接模型时必须给明确报错，而不是崩在采样里
+    try:
+        restore_node.run(images, "flux3", 0.5, "auto", "first_frame", 512, 0.5, 0.15,
+                         1.0, 6, 64, 8, 8, "", None, None)
+    except ValueError as e:
+        msg = str(e)
+        assert "engine=flux3" in msg and "model" in msg, msg
+        print("flux3 guard:", msg[:80], "...")
+    else:
+        raise AssertionError("engine=flux3 缺模型时应当抛 ValueError")
     # 框外必须原样不动
     h, w = pix.shape[:2]
     keep = (mask[0].cpu().numpy() < 0.02)

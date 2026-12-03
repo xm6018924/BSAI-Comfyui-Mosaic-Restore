@@ -46,7 +46,7 @@ git clone https://github.com/xm6018924/BSAI-Comfyui-Mosaic-Restore.git
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
-| `engine` | auto | `auto` 接了超分模型就用模型，否则 lanczos；`upscale_model` 强制用模型；`lanczos` 无模型基线（只管抹方块）；`none` 只回贴 |
+| `engine` | auto | `auto` 接了超分模型就用模型，否则 lanczos；`upscale_model` 强制用模型；`lanczos` 无模型基线（只管抹方块）；`none` 只回贴；`flux3` 逐框交给 flux3 参考重绘（要接 model/clip/vae） |
 | `sensitivity` | 0.5 | 越高越激进，误检也更多 |
 | `block_size` | auto | 格子边长；已知码块大小（6/8/12/16/20/24/32…）时直接填，检测更快更稳 |
 | `detect_scope` | first_frame | 视频批次：只测首帧（最稳）/ 每帧都测 / 整批并集 |
@@ -56,6 +56,10 @@ git clone https://github.com/xm6018924/BSAI-Comfyui-Mosaic-Restore.git
 | `strength` | 1.0 | 回贴不透明度；想让码区「半修复」可以调到 0.6~0.8 |
 | `feather` | 6 | 边缘羽化，避免接缝 |
 | `manual_boxes` | 空 | 手填 `x0,y0,x1,y1`，多个用 `;` 分隔；填了就跳过自动检测 |
+| `flux3_prompt` | 去马赛克… | 只在 `engine=flux3` 时生效：写「要重画成什么」，构图由参考 latent 锚住 |
+| `flux3_steps` | 20 | flux3 采样步数 |
+| `flux3_cfg` | 1.0 | flux3 是蒸馏模型，基本不吃 CFG |
+| `flux3_denoise` | 1.0 | 调低（0.5~0.7）会更贴原码区，调高更"敢重画" |
 
 ### 推荐组合
 
@@ -112,6 +116,12 @@ LoadImage ─→ 裁切 ─ patches ─→ VAEEncode ─┬─→ ReferenceLaten
 | 条件 | `ReferenceLatent` 把码区 latent 挂到正向条件上 | 用 `InpaintModelConditioning`（它给的是 concat_latent + noise_mask，不是 flux3 的 reference_latents） |
 
 flux3 拿到参考 latent 后是**整块重画**，所以 `masks` 在这条链路里不用；`work_side` 决定重绘分辨率（768~1024 较稳），`feather` 决定贴回接缝。提示词写「去马赛克 + 要保留什么」，构图和配色由参考图锚住。
+
+### 一键版（推荐）
+
+也可以不走「裁切 + 外部重绘」，直接用 **`BSAI 马赛克修复` 的 `engine=flux3`**：节点内部对每个检测框做 `VAEEncode → reference_latents → KSampler → VAEDecode → 羽化回贴`，只多接三个输入 `model / clip / vae`。
+
+示例：`examples/flux3_oneclick_workflow.json`（LoadImage + 三个 Loader + 一键修复 + 保存/预览）。`flux3_denoise` 调低可让结果更贴原图，`flux3_prompt` 写清「要重画成什么」。
 
 ---
 

@@ -36,7 +36,8 @@ BLOCK_CHOICES = ["auto"] + [str(v) for v in
 
 _ENGINE_TIP = ("修复引擎：auto=接了超分模型就用模型，否则用 lanczos；"
                "upscale_model=Load Upscale Model（4x-UltraSharp / RealESRGAN，细节最好）；"
-               "lanczos=无模型基线；none=只回贴不改像素")
+               "lanczos=无模型基线；none=只回贴不改像素；"
+               "flux3=接 flux3 参考重绘模型（model+clip+prompt），整块重画，细节最真但最慢")
 
 
 def _to_np(images: torch.Tensor) -> np.ndarray:
@@ -136,8 +137,8 @@ class BSAIMosaicRestore:
         return {
             "required": {
                 "images": ("IMAGE",),
-                "engine": (["auto", "upscale_model", "lanczos", "none"], {"default": "auto",
-                                                                          "tooltip": _ENGINE_TIP}),
+                "engine": (["auto", "upscale_model", "lanczos", "none", "flux3"],
+                           {"default": "auto", "tooltip": _ENGINE_TIP}),
                 "sensitivity": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.05,
                                           "tooltip": "检测灵敏度，越高越激进"}),
                 "block_size": (BLOCK_CHOICES, {"default": "auto",
@@ -159,10 +160,22 @@ class BSAIMosaicRestore:
                 "max_regions": ("INT", {"default": 16, "min": 1, "max": 64, "step": 1}),
                 "manual_boxes": ("STRING", {"default": "", "multiline": True,
                                             "tooltip": "手填框 x0,y0,x1,y1；多个用分号分隔，填了就跳过自动检测"}),
+                "flux3_prompt": ("STRING", {"default": "去马赛克，恢复清晰细节，保持原构图、原光线与原肤色",
+                                            "multiline": True,
+                                            "tooltip": "engine=flux3 时的提示词：写“要重画成什么”，构图靠参考 latent 锚住"}),
+                "flux3_steps": ("INT", {"default": 20, "min": 1, "max": 100, "step": 1,
+                                        "tooltip": "flux3 采样步数"}),
+                "flux3_cfg": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 10.0, "step": 0.1,
+                                        "tooltip": "flux3 用 1.0（蒸馏模型不吃 CFG）"}),
+                "flux3_denoise": ("FLOAT", {"default": 1.0, "min": 0.05, "max": 1.0, "step": 0.05,
+                                            "tooltip": "越低越贴近原码区（1.0=整块重画）"}),
             },
             "optional": {
                 "mask": ("MASK", {"tooltip": "外部蒙版（手绘），优先于自动检测"}),
                 "upscale_model": ("UPSCALE_MODEL", {"tooltip": "接 Load Upscale Model，engine=auto 时自动启用"}),
+                "model": ("MODEL", {"tooltip": "engine=flux3：接 flux3 的 UNETLoader 输出"}),
+                "clip": ("CLIP", {"tooltip": "engine=flux3：接 CLIPLoader(type=flux3) + qwen3vl_4b"}),
+                "vae": ("VAE", {"tooltip": "engine=flux3：接 flux2-vae.safetensors"}),
             },
         }
 
@@ -173,7 +186,9 @@ class BSAIMosaicRestore:
 
     def run(self, images, engine, sensitivity, block_size, detect_scope, work_side, deblock,
             sharpen, strength, feather, min_area, expand, max_regions, manual_boxes="",
-            mask=None, upscale_model=None):
+            flux3_prompt="去马赛克，恢复清晰细节，保持原构图、原光线与原肤色",
+            flux3_steps=20, flux3_cfg=1.0, flux3_denoise=1.0,
+            mask=None, upscale_model=None, model=None, clip=None, vae=None):
         t0 = time.time()
         rgb, alpha = _split_alpha(images)
         frames = _to_np(rgb)
@@ -188,13 +203,28 @@ class BSAIMosaicRestore:
             eng = "upscale_model" if upscale_model is not None else "lanczos"
         if eng == "upscale_model" and upscale_model is None:
             eng = "lanczos"
+        if eng == "flux3":
+            missing = [k for k, v in (("model", model), ("clip", clip), ("vae", vae)) if v is None]
+            if missing:
+                raise ValueError(
+                    "engine=flux3 需要同时接上 " + " / ".join(missing) +
+                    "：UNETLoader(Flux3 模型) → model、CLIPLoader(type=flux3 + qwen3vl_4b) → clip、"
+                    "VAELoader(flux2-vae.safetensors) → vae")
 
         pbar = _progress(n)
         outs = []
         for i, (frame, det) in enumerate(zip(frames, dets)):
-            outs.append(restore_frame(frame, det, engine=eng, upscale_model=upscale_model,
-                                      work_side=work_side, sharpen=sharpen, deblock=deblock,
-                                      strength=strength, feather=feather))
+            if eng == "flux3":
+                from ..core.flux3_ref import restore_frame_flux3
+                outs.append(restore_frame_flux3(frame, det, model, clip, vae,
+                                                prompt=flux3_prompt, steps=flux3_steps,
+                                                cfg=flux3_cfg, denoise=flux3_denoise,
+                                                feather=feather, strength=strength,
+                                                work_side=work_side, seed=20261203 + i * 97))
+            else:
+                outs.append(restore_frame(frame, det, engine=eng, upscale_model=upscale_model,
+                                          work_side=work_side, sharpen=sharpen, deblock=deblock,
+                                          strength=strength, feather=feather))
             if pbar is not None:
                 pbar.update(1)
 
