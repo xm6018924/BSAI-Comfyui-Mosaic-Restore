@@ -38,7 +38,7 @@ git clone https://github.com/xm6018924/BSAI-Comfyui-Mosaic-Restore.git
 | --- | --- | --- |
 | **BSAI 马赛克检测** | 自动找码区，输出 MASK / BOXES / 预览 / 诊断信息 | 想先看看检测准不准，或要把 MASK 接到别的节点 |
 | **BSAI 马赛克修复（一键）** | 检测 → 裁块 → 重建 → 羽化回贴，一步出图 | 90% 的场景用这个 |
-| **BSAI 马赛克区域裁切** | 只把码区裁成小图 + 上下文 | 想用别的模型重绘（Flux / SDXL inpaint / 换脸） |
+| **BSAI 马赛克区域裁切** | 只把码区裁成小图 + 上下文（`patches / ctx / info / masks`） | 想用别的模型重绘（Flux Fill / SDXL inpaint / 换脸） |
 | **BSAI 马赛克区域回贴** | 把修好的小块按原位羽化贴回 | 配合上一个节点，做成「裁切→外部处理→回贴」 |
 | **BSAI 马赛克框选蒙版** | 手填坐标生成 MASK | 自动检测拿不准时兜底 |
 
@@ -62,9 +62,34 @@ git clone https://github.com/xm6018924/BSAI-Comfyui-Mosaic-Restore.git
 * **照片 / 视频帧**：`engine=auto` + `4x-UltraSharp` + `work_side=512` + `feather=6`
 * **平涂插画 / 二次元**：`engine=lanczos`（模型容易把色块啃出杂色）+ `deblock=0.7`
 * **只想抹掉方块、保住画面**：`engine=lanczos` + `sharpen=0` + `strength=0.9`
-* **外接重绘**：裁切 →（Flux / inpaint）→ 回贴，`work_side` 按你的重绘模型定
+* **外接重绘**：裁切 →（Flux Fill / inpaint）→ 回贴，`work_side` 按你的重绘模型定
 
 示例流程图：`examples/mosaic_restore_workflow.json`（LoadImage + UpscaleModelLoader + 一键修复 + SaveImage）。
+
+---
+
+## Flux Fill 重绘（真的把细节长回来）
+
+超分只能把「已有的色块」摊平，长不出不存在的五官。当码块很大（比如 38px 格子 → 有效分辨率只有 19×25）时，唯一出路是**让扩散模型按提示词重绘码区**，再用回贴保住码区外的像素。
+
+`examples/flux_fill_inpaint_workflow.json` 就是这条链路：
+
+```
+LoadImage ─┬─→ BSAI 马赛克区域裁切 ─ patches ─┐
+           │            └──── masks ─────────┤
+           │                                ↓
+           │                       InpaintModelConditioning ← VAE / ±提示词
+           │                                ↓
+           │                    KSampler(flux fill) → VAEDecode
+           │                                ↓
+           └──────────────────→ BSAI 马赛克区域回贴 → SaveImage / PreviewImage
+```
+
+* 裁切节点新加的 **`masks`** 输出就是给 inpaint 用的码区蒙版（和 `patches` 同尺寸，`work_side` 缩放同步），`ctx` 负责记住每块的原位置，回贴时不用你手动对位。
+* 需要把 **`flux1-fill-dev.safetensors`** 放到 `models/diffusion_models/`（fp8 版约 12GB）；`t5xxl_fp16` / `clip_l.safetensors` / `ae.safetensors` 一般已有。
+* `DualCLIPLoader` 的 `type` 必须选 `flux`；`KSampler` 用 `steps=20 / cfg=1.0 / euler+simple`，`FluxGuidance` 给 30（编辑任务的常用值，想更贴原图可降到 10~15）。
+* 提示词写「主体 + 场景 + 质感」，例如「清晰人像照片，五官清晰，自然皮肤纹理，与周围画面无缝衔接，无方块」——Flux 靠这句话决定重绘内容。
+* 没装 fill 模型时，图会在 `UNETLoader` 处停下报「Value not in list」，其余连线可直接复用。
 
 ---
 

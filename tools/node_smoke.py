@@ -82,8 +82,10 @@ def main() -> int:
     assert float(bm.min()) >= 0.0 and float(bm.max()) <= 1.0
 
     crop = classes["BSAIMosaicCrop"]()
-    patches, ctx, cinfo = crop.run(images, 8, 512, 0.5, "auto", "first_frame", 8, None, "")
-    print("crop:", patches.shape, cinfo)
+    patches, ctx, cinfo, pmasks = crop.run(images, 8, 512, 0.5, "auto", "first_frame", 8, None, "")
+    print("crop:", patches.shape, pmasks.shape, cinfo)
+    assert pmasks.shape[0] == patches.shape[0]
+    assert pmasks.shape[1:] == patches.shape[1:3]
     paste = classes["BSAIMosaicPaste"]()
     (back,) = paste.run(images, patches, ctx, 1.0, 6)
     print("paste:", back.shape)

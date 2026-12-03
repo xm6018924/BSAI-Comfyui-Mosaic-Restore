@@ -237,8 +237,8 @@ class BSAIMosaicCrop:
             },
         }
 
-    RETURN_TYPES = ("IMAGE", "BSAI_MOSAIC_CTX", "STRING")
-    RETURN_NAMES = ("patches", "ctx", "info")
+    RETURN_TYPES = ("IMAGE", "BSAI_MOSAIC_CTX", "STRING", "MASK")
+    RETURN_NAMES = ("patches", "ctx", "info", "masks")
     FUNCTION = "run"
     CATEGORY = "BSAI/MosaicRestore"
 
@@ -251,6 +251,7 @@ class BSAIMosaicCrop:
                             max_regions=max_regions, manual_boxes=boxes, mask=mask)
 
         patches = []
+        patch_masks = []
         items = []
         for i, (frame, det) in enumerate(zip(frames, dets)):
             h, w = frame.shape[:2]
@@ -271,6 +272,13 @@ class BSAIMosaicCrop:
                         p = F.interpolate(p, size=(oh, ow), mode="bicubic", align_corners=False,
                                           antialias=True)
                 patches.append(p[0].movedim(-3, -1).numpy())
+                # 供外接 inpaint 用的码区蒙版：和 patch 同尺寸、同缩放
+                m_crop = det["mask"][y0:y1, x0:x1].copy()
+                if (oh, ow) != (ch, cw):
+                    mt = torch.from_numpy(np.ascontiguousarray(m_crop))[None, None]
+                    mt = F.interpolate(mt, size=(oh, ow), mode="nearest")
+                    m_crop = mt[0, 0].numpy()
+                patch_masks.append(np.ascontiguousarray(m_crop, dtype=np.float32))
                 items.append({
                     "img": i, "box": b, "crop_hw": [ch, cw],
                     "mask": det["mask"][y0:y1, x0:x1].copy(),
@@ -280,20 +288,26 @@ class BSAIMosaicCrop:
             ph = max(p.shape[0] for p in patches)
             pw = max(p.shape[1] for p in patches)
             padded = []
-            for p in patches:
+            padded_masks = []
+            for p, m in zip(patches, patch_masks):
                 if p.shape[0] == ph and p.shape[1] == pw:
                     padded.append(p)
+                    padded_masks.append(m)
                 else:
                     ph_pad = np.pad(p, ((0, ph - p.shape[0]), (0, pw - p.shape[1]), (0, 0)), mode="edge")
                     padded.append(ph_pad)
+                    padded_masks.append(np.pad(m, ((0, ph - m.shape[0]), (0, pw - m.shape[1])),
+                                               mode="constant", constant_values=0.0))
             patch_t = _to_img(np.stack(padded, 0))
+            mask_t = torch.from_numpy(np.stack(padded_masks, 0).astype(np.float32))
         else:
             patch_t = torch.zeros((0, 8, 8, 3), dtype=torch.float32)
+            mask_t = torch.zeros((0, 8, 8), dtype=torch.float32)
 
         ctx = {"items": items, "count": len(items)}
         info = json.dumps({"patches": len(items),
                            "boxes": [it["box"] for it in items][:32]}, ensure_ascii=False)
-        return (patch_t, ctx, info)
+        return (patch_t, ctx, info, mask_t)
 
 
 class BSAIMosaicPaste:
