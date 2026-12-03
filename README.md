@@ -20,10 +20,15 @@ ComfyUI 里的**马赛克（像素化）区域检测 + 修复**节点包。
 
 ## 安装
 
-把整个目录放进 `ComfyUI/custom_nodes/`，重启 ComfyUI 即可。依赖只有 `numpy / torch / Pillow`，
-`scipy` 可选（有它会做形态学清理，没有也能跑）。
+```bash
+cd ComfyUI/custom_nodes
+git clone https://github.com/xm6018924/BSAI-Comfyui-Mosaic-Restore.git
+```
 
-菜单分类：`BSAI / MosaicRestore`。
+或者直接把整个目录拷进 `ComfyUI/custom_nodes/`，重启 ComfyUI 即可。依赖只有
+`numpy / torch / Pillow`，`scipy` 可选（有它会做形态学清理，没有也能跑）。
+
+菜单分类：`BSAI / MosaicRestore`。示例流程见 `examples/mosaic_restore_workflow.json`。
 
 ---
 
