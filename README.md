@@ -93,6 +93,28 @@ LoadImage ─┬─→ BSAI 马赛克区域裁切 ─ patches ─┐
 
 ---
 
+## flux3 参考重绘（没有 fill 权重也能走）
+
+`examples/flux3_edit_workflow.json` 是另一条路：用**参考图重绘**代替 inpaint。
+
+```
+LoadImage ─→ 裁切 ─ patches ─→ VAEEncode ─┬─→ ReferenceLatent → KSampler → VAEDecode → 回贴
+                     └── ctx ─────────────┴──────────────────────────────────────────────┘
+```
+
+关键点，接错就会报 `mat1 and mat2 shapes cannot be multiplied`：
+
+| 位置 | flux3 必须这么配 | 常见错误 |
+| --- | --- | --- |
+| `UNETLoader` | `Flux3\flux3-image-klein-int8-convrot.safetensors` | — |
+| CLIP | `CLIPLoader` + `type=flux3` + `qwen3vl_4b_bf16`（8 层拼接 → 20480 维） | 用 `DualCLIPLoader(t5xxl+clip_l, flux)`（4096 维）必然乘不起来 |
+| VAE | `flux2-vae.safetensors` | 用 `ae.safetensors`（Flux.1 的） |
+| 条件 | `ReferenceLatent` 把码区 latent 挂到正向条件上 | 用 `InpaintModelConditioning`（它给的是 concat_latent + noise_mask，不是 flux3 的 reference_latents） |
+
+flux3 拿到参考 latent 后是**整块重画**，所以 `masks` 在这条链路里不用；`work_side` 决定重绘分辨率（768~1024 较稳），`feather` 决定贴回接缝。提示词写「去马赛克 + 要保留什么」，构图和配色由参考图锚住。
+
+---
+
 ## 检测是怎么工作的
 
 像素化 = 把画面切成 `s×s` 格子、每格填同一个均值，于是该区域同时满足：
