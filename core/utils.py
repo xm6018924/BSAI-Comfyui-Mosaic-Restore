@@ -23,8 +23,8 @@ def box_sum_1d(x: np.ndarray, k: int) -> np.ndarray:
         return x
     pad = [(0, 0)] * (x.ndim - 1) + [(r, r)]
     p = np.pad(x, pad, mode="edge")
-    zeros = np.zeros(x.shape[:-1] + (1,), dtype=np.float64)
-    cs = np.concatenate((zeros, np.cumsum(p, axis=-1, dtype=np.float64)), axis=-1)
+    zeros = np.zeros(x.shape[:-1] + (1,), dtype=np.float32)
+    cs = np.concatenate((zeros, np.cumsum(p, axis=-1, dtype=np.float32)), axis=-1)
     out = cs[..., k:] - cs[..., :-k]
     return out.astype(np.float32)
 

@@ -17,7 +17,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from ..core.detect import BLOCK_CANDIDATES
+from ..core.detect import BLOCK_MAX, BLOCK_MIN
 from ..core.pipeline import (detect_batch, paste_region, preview_frame, restore_frame,
                              summarize)
 from ..core.utils import clamp_box, draw_boxes, feather_mask, mask_from_boxes, parse_boxes
@@ -28,7 +28,11 @@ except Exception:  # 允许脱离 ComfyUI 直接跑自测
     ProgressBar = None
 
 
-BLOCK_CHOICES = ["auto"] + [str(v) for v in BLOCK_CANDIDATES]
+# 检测本身支持 BLOCK_MIN~BLOCK_MAX 之间任意整数（含被缩放后的非整数格距），
+# 这里给出常用档位；拿不准就选 auto。
+BLOCK_CHOICES = ["auto"] + [str(v) for v in
+                            (6, 8, 10, 12, 14, 16, 18, 20, 24, 28, 32, 36, 40, 48, 56, 64, 80, 96, 128)
+                            if BLOCK_MIN <= v <= BLOCK_MAX]
 
 _ENGINE_TIP = ("修复引擎：auto=接了超分模型就用模型，否则用 lanczos；"
                "upscale_model=Load Upscale Model（4x-UltraSharp / RealESRGAN，细节最好）；"

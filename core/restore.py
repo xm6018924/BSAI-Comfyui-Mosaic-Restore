@@ -122,10 +122,24 @@ def restore_patch(patch: torch.Tensor, block_size: int = 8, engine: str = "lancz
 
     h, w = int(patch.shape[1]), int(patch.shape[2])
     x = patch.movedim(-1, -3).to(torch.float32)
+    ref = x
+
+    # 0) 先把“马赛克”投回它的真实分辨率：一块 s×s 只有一个颜色，取格心均值再
+    #    双三次插回去，硬方块就变成平滑过渡（等效于把信息量还原到 w/s × h/s），
+    #    后面的超分模型拿到的是一张“低清照片”而不是“一堆色块”，出图才不是糊块。
+    s_int = int(round(float(block_size or 8)))
+    if s_int >= 6 and h >= 2 * s_int and w >= 2 * s_int:
+        ch = max(1, int(round(h / s_int)))
+        cw = max(1, int(round(w / s_int)))
+        small = F.interpolate(x, size=(ch, cw), mode="area")
+        x = F.interpolate(small, size=(h, w), mode="bicubic", align_corners=False).clamp(0.0, 1.0)
+        deblock = 0.0  # 已经没有硬边可软化了
 
     # 1) 软化硬方块边：像素化块是“硬阶跃”，先轻度模糊，超分时更容易长出自然细节
+    #    sigma 要封顶：大码格（30~60px）按比例算会到 4~6px，那等于把整块抹平，
+    #    修复后只剩一团糊 —— 只需要把 1~2px 的硬边化开就够了。
     if deblock and deblock > 0:
-        sigma = max(0.6, float(block_size or 8) * 0.22 * float(deblock))
+        sigma = min(2.5, max(0.6, float(block_size or 8) * 0.22 * float(deblock)))
         x = blur2d(x, sigma)
 
     engine = (engine or "lanczos").lower()
@@ -153,6 +167,6 @@ def restore_patch(patch: torch.Tensor, block_size: int = 8, engine: str = "lancz
 
     # 5) 颜色对齐 + 轻锐化
     if color_match:
-        y = match_color(y, x)
+        y = match_color(y, ref)
     y = unsharp(y, sharpen)
     return y.movedim(-3, -1)

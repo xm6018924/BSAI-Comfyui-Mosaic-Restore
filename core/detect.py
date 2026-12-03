@@ -31,7 +31,11 @@ except Exception:  # pragma: no cover
     _ndi = None
 
 
-BLOCK_CANDIDATES = (6, 8, 10, 12, 14, 16, 18, 20, 24, 28, 32)
+# 像素化格子可以是任意整数尺寸：AI 出图/视频常把低分辨率马赛克放大，格子会落在
+# 30~60 这类“非标准值”上（实测 38、42 都见过），所以不再用离散候选表，而是
+# 在 [BLOCK_MIN, BLOCK_MAX] 上逐 lag 扫一遍自相关尖峰。
+BLOCK_MIN = 5
+BLOCK_MAX = 128
 
 # 强阶跃阈值（0~1 浮点图，约 5/255）
 STEP_TAU = 0.02
@@ -64,50 +68,75 @@ def _rng():
 # 相位 / 证据图
 # --------------------------------------------------------------------------
 
-def _profile_period_score(profile: np.ndarray, s: int) -> float:
-    """投影剖面在 lag=s 处的自相关“局部尖峰”强度。
-
-    像素化区域会在每条格线上留下连续的强阶跃，投影剖面因此出现等间距尖峰；
-    自然纹理的自相关只会单调衰减，不会在某个特定 lag 上冒尖。
-    """
+def _acf_curve(profile: np.ndarray, max_lag: int) -> np.ndarray:
+    """一次 FFT 求出投影剖面 0..max_lag 的自相关（等价于逐 lag 的内积均值）。"""
     p = np.asarray(profile, dtype=np.float64)
-    if p.size < 2 * s + 4:
-        return 0.0
+    n = p.size
+    out = np.zeros(max_lag + 1, dtype=np.float64)
+    if n < 4:
+        return out
     p = p - p.mean()
     var = float((p * p).mean())
     if var <= 1e-12:
-        return 0.0
+        return out
+    size = 1
+    while size < 2 * n:
+        size <<= 1
+    f = np.fft.rfft(p, size)
+    ac = np.fft.irfft(f * np.conj(f), size)[: max_lag + 1]
+    lags = np.arange(out.size)
+    overlap = np.maximum(n - lags, 1)
+    out = ac / (overlap * var)
+    out[0] = 1.0
+    return out
 
-    def acf(k: int) -> float:
-        if k <= 0 or k >= p.size:
-            return 0.0
-        return float((p[k:] * p[:-k]).mean() / var)
 
-    a = acf(s)
-    left = acf(s - 1)
-    right = acf(s + 1)
-    return a - 0.5 * (left + right)
+def _period_spikes(profile: np.ndarray, max_lag: int) -> dict:
+    """把自相关曲线转成“每个 lag 的局域尖峰强度” {lag: score}。
+
+    像素化区域会在每条格线上留下等间距的强阶跃，剖面自相关因此在 lag=s 上冒尖；
+    自然纹理只会单调衰减。用 k 处减去左右邻居的均值，把“整体相关性强”与
+    “只在这个周期上强”区分开。
+    """
+    ac = _acf_curve(profile, max_lag + 2)
+    scores = {}
+    for k in range(2, max_lag + 1):
+        # 末尾几个 lag 的右邻居会被截断成 0，尖峰会虚高，所以多算两格再丢弃尾部
+        left = ac[k - 1]
+        right = ac[k + 1]
+        scores[k] = float(ac[k] - 0.5 * (left + right))
+    return scores
 
 
-def _block_recon(gray: np.ndarray, s: int, phase_x: int, phase_y: int) -> np.ndarray:
-    """按 s 与相位做“块均值 -> 重复上采样”，得到像素化重建图。"""
+
+def _grid_axes(n: int, s: float, phase: float) -> np.ndarray:
+    """一维格子编号：边界在 phase + k*s 处（s 允许小数，用来吸收缩放带来的漂移）。"""
+    idx = np.floor((np.arange(n, dtype=np.float64) - float(phase)) / float(s)).astype(np.int64)
+    return idx - idx.min()
+
+
+def _block_recon(gray: np.ndarray, s: float, phase_x: float, phase_y: float) -> np.ndarray:
+    """按 s 与相位做“格内均值 -> 铺回原尺寸”，得到像素化重建图。
+
+    s 用浮点数：像素化图被整体缩放/放大过（很常见）时，格子间距不是整数，
+    用整数 s 会在画幅另一端累积 1~2 像素的相位漂移，格线判据随之失效。
+    """
     h, w = gray.shape
-    s = max(1, int(s))
-    pl, pt = int(phase_x) % s, int(phase_y) % s
-    g = np.pad(gray, ((pt, 0), (pl, 0)), mode="edge")
-    ph, pw = g.shape
-    H = int(math.ceil(ph / s)) * s
-    W = int(math.ceil(pw / s)) * s
-    g = np.pad(g, ((0, H - ph), (0, W - pw)), mode="edge")
-    blocks = g.reshape(H // s, s, W // s, s).mean(axis=(1, 3))
-    rec = np.repeat(np.repeat(blocks, s, axis=0), s, axis=1)
-    return rec[pt:pt + h, pl:pl + w].astype(np.float32)
+    s = max(1e-3, float(s))
+    cy = _grid_axes(h, s, phase_y)
+    cx = _grid_axes(w, s, phase_x)
+    nx = int(cx.max()) + 1
+    idx = (cy[:, None] * nx + cx[None, :]).ravel()
+    total = np.bincount(idx, weights=gray.ravel(), minlength=int(cy.max() + 1) * nx)
+    count = np.bincount(idx, minlength=int(cy.max() + 1) * nx)
+    means = (total / np.maximum(count, 1)).astype(np.float32)
+    return means[idx].reshape(h, w)
 
 
-def _maps(gray: np.ndarray, s: int, phase_x: int, phase_y: int):
+def _maps(gray: np.ndarray, s: float, phase_x: float, phase_y: float):
     """返回 (gridness, total, resid)。"""
     h, w = gray.shape
-    s = max(1, int(s))
+    s = max(1e-3, float(s))
     dx = np.zeros((h, w), dtype=np.float32)
     dy = np.zeros((h, w), dtype=np.float32)
     if w > 1:
@@ -115,13 +144,25 @@ def _maps(gray: np.ndarray, s: int, phase_x: int, phase_y: int):
     if h > 1:
         dy[1:, :] = np.abs(np.diff(gray, axis=0))
 
-    xs = np.arange(w)
-    ys = np.arange(h)
-    col_on = ((xs % s) == (phase_x % s)).astype(np.float32)[None, :]
-    row_on = ((ys % s) == (phase_y % s)).astype(np.float32)[:, None]
+    cx = _grid_axes(w, s, phase_x)
+    cy = _grid_axes(h, s, phase_y)
+    # 边界两侧各放宽 B 像素：像素化图被缩放 / JPEG 压过之后，原本的硬阶跃会摊成
+    # 2~3 像素的斜坡，只认“正好压在格线上”的那一列会把 70% 的边缘能量漏掉。
+    # 放宽的宽度必须很小且与 s 基本无关：一旦按 s 同比放大，2s / 3s 这类倍频
+    # 会因为覆盖面更宽而拿到更高的“合格面积”，把真实周期顶掉。
+    # 小格子（s<=9）本来就是清晰硬边，不放宽，否则 6 px 的假格子会被一起放过。
+    band = 0 if s <= 9 else (1 if s < 32 else 2)
+    col_on = np.zeros(w, dtype=np.float32)
+    row_on = np.zeros(h, dtype=np.float32)
+    px_b = np.nonzero(cx[1:] != cx[:-1])[0] + 1
+    py_b = np.nonzero(cy[1:] != cy[:-1])[0] + 1
+    for p in px_b:
+        col_on[max(0, p - band): min(w, p + band + 1)] = 1.0
+    for p in py_b:
+        row_on[max(0, p - band): min(h, p + band + 1)] = 1.0
 
-    k = int(max(3, 2 * s + 1))
-    on = box_blur_2d(dx * col_on, k) + box_blur_2d(dy * row_on, k)
+    k = int(max(3, round(2 * s + 1)))
+    on = box_blur_2d(dx * col_on[None, :], k) + box_blur_2d(dy * row_on[:, None], k)
     total = box_blur_2d(dx, k) + box_blur_2d(dy, k)
     gridness = on / np.maximum(total, 1e-6)
 
@@ -173,31 +214,38 @@ def estimate_grid(gray: np.ndarray, block_size: int = 0):
     prof_y = np.minimum(dy, STEP_CLIP).sum(axis=1).astype(np.float64)
 
     fixed = bool(block_size and int(block_size) >= 2)
-    candidates = [int(block_size)] if fixed else list(BLOCK_CANDIDATES)
+    max_lag = int(min(BLOCK_MAX, max(BLOCK_MIN + 1, min(gray.shape) // 3)))
+    if fixed:
+        max_lag = max(max_lag, int(block_size) + 2)
 
-    scores = {}
-    for s in candidates:
-        sx = _profile_period_score(prof_x, s)
-        sy = _profile_period_score(prof_y, s)
-        scores[s] = (sx, sy)
+    sx_all = _period_spikes(prof_x, max_lag)
+    sy_all = _period_spikes(prof_y, max_lag)
+    scores = {s: (sx_all.get(s, 0.0), sy_all.get(s, 0.0))
+              for s in range(BLOCK_MIN, max_lag + 1)}
 
     if fixed:
-        shortlist = candidates
+        s_fix = int(block_size)
+        scores.setdefault(s_fix, (sx_all.get(s_fix, 0.0), sy_all.get(s_fix, 0.0)))
+        shortlist = [s_fix]
     else:
         ranked = sorted(scores.items(), key=lambda kv: -(kv[1][0] + kv[1][1]))
+        top_score = ranked[0][1][0] + ranked[0][1][1]
         shortlist = [s for s, (sx, sy) in ranked
-                     if max(sx, sy) >= PERIOD_MIN and (0.5 * (sx + sy)) >= 0.5 * max(
-                         scores[ranked[0][0]][0] + scores[ranked[0][0]][1], 1e-6)][:2]
+                     if max(sx, sy) >= PERIOD_MIN
+                     and (sx + sy) >= 0.5 * max(top_score, 1e-6)][:3]
+        # 真实周期 s 的自相关在 2s / 3s 上同样会尖；块均值重建能区分二者
+        # （2s 上会留下残差），所以把倍频一并纳入候选，交给合格面积裁决。
+        for mult in (2, 3):
+            if not shortlist:
+                break
+            m = shortlist[0] * mult
+            if 0 < m <= max_lag and m not in shortlist:
+                shortlist.append(m)
 
     per_scale = {}
     best = None
-    for s in candidates:
-        sx, sy = scores[s]
-        if s not in shortlist:
-            per_scale[s] = {"conf": 0.0, "phx": 0, "phy": 0, "cx": round(sx, 4),
-                            "cy": round(sy, 4), "area": 0.0}
-            continue
-
+    for s in shortlist:
+        sx, sy = scores.get(s, (0.0, 0.0))
         px = _profile_phase(prof_x, s)
         py = _profile_phase(prof_y, s)
 
@@ -228,15 +276,62 @@ def estimate_grid(gray: np.ndarray, block_size: int = 0):
         conf = math.sqrt(min(1.0, area / AREA_REF))
         per_scale[s] = {"conf": conf, "phx": int(px), "phy": int(py),
                         "cx": round(sx, 4), "cy": round(sy, 4), "area": round(area, 5)}
-        if best is None or conf > best[0] + 1e-6 or (abs(conf - best[0]) <= 1e-6 and s > best[1]):
-            best = (conf, s, px, py)
+        # 排序用**原始合格面积**而不是封顶后的 conf：真码区动辄几十个百分点，
+        # 用 conf 会让 2s / 3s 倍频同样满分，再被“同分取大”顶掉真实周期。
+        if best is None or area > best[0] + 1e-6 or (abs(area - best[0]) <= 1e-6 and s > best[1]):
+            best = (area, s, px, py)
 
     if best is None:
         return {"scale": 0, "phase_x": 0, "phase_y": 0, "confidence": 0.0, "per_scale": per_scale}
 
-    conf, s, px, py = best
-    return {"scale": int(s), "phase_x": int(px), "phase_y": int(py),
+    area_best, s, px, py = best
+    conf = math.sqrt(min(1.0, float(area_best) / AREA_REF))
+    # 整数周期 -> 浮点周期（吸收缩放造成的格距漂移），只有合格面积明显变大才采纳
+    area0 = float(per_scale.get(s, {}).get("area", 0.0))
+    area2, s2, px2, py2 = _refine_grid(gray, s, px, py, area0)
+    if area2 > area0 * 1.02:
+        conf = math.sqrt(min(1.0, area2 / AREA_REF))
+        s, px, py = s2, px2, py2
+        per_scale[s] = {"conf": conf, "phx": px, "phy": py,
+                        "cx": 0.0, "cy": 0.0, "area": round(area2, 5)}
+    return {"scale": float(s), "phase_x": float(px), "phase_y": float(py),
             "confidence": float(conf), "per_scale": per_scale}
+
+
+def _refine_grid(gray, s, px, py, area0):
+    """把整数周期细化为浮点周期：像素化图被缩放过后，格距常是 37.9 这种小数。
+
+    只在 ±1 px 内粗搜 + 0.1 步长细搜，避免把 8 px 的码格“优化”成 6.8 这种
+    只在小尺度上凑出来的假周期；相位只在合格面积很小时才补试。
+    """
+    best = (float(area0), float(s), float(px), float(py))
+    if area0 <= 0:
+        return best
+
+    def try_one(cs, cx_, cy_):
+        nonlocal best
+        a = _q_area(gray, cs, cx_, cy_)
+        if a > best[0] + 1e-6:
+            best = (a, float(cs), float(cx_), float(cy_))
+
+    coarse = [float(s) + d for d in (-1.0, -0.5, 0.5, 1.0)]
+    for cs in coarse:
+        if cs >= 3:
+            try_one(cs, px, py)
+    if best[1] != float(s):
+        fine_base = best[1]
+        for d in (-0.1, 0.1):
+            if fine_base + d >= 3:
+                try_one(fine_base + d, px, py)
+    if best[0] >= 0.02:
+        return best
+    s2, px2, py2 = best[1], best[2], best[3]
+    for dpx in (-1, 0, 1):
+        for dpy in (-1, 0, 1):
+            if dpx == 0 and dpy == 0:
+                continue
+            try_one(s2, px2 + dpx, py2 + dpy)
+    return best
 
 
 def refine_scale(gray: np.ndarray, info: dict, mask: np.ndarray, max_residual: float = 0.015) -> dict:
@@ -267,11 +362,11 @@ def refine_scale(gray: np.ndarray, info: dict, mask: np.ndarray, max_residual: f
 # 蒙版 / 框
 # --------------------------------------------------------------------------
 
-def _clean_mask(binary: np.ndarray, s: int, min_area: int) -> np.ndarray:
+def _clean_mask(binary: np.ndarray, s: float, min_area: int) -> np.ndarray:
     m = (binary > 0).astype(np.uint8)
     if _ndi is None:
         return m
-    k = max(3, int(s) + 1)
+    k = max(3, int(round(float(s))) + 1)
     m = _ndi.binary_closing(m, structure=np.ones((k, k), dtype=bool))
     m = _ndi.binary_fill_holes(m).astype(np.uint8)
     lab, n = _ndi.label(m)
@@ -285,14 +380,14 @@ def _clean_mask(binary: np.ndarray, s: int, min_area: int) -> np.ndarray:
     return m.astype(np.uint8)
 
 
-def _align_to_grid(v0: int, v1: int, s: int, phase: int, limit: int):
-    s = max(1, int(s))
+def _align_to_grid(v0: int, v1: int, s: float, phase: float, limit: int):
+    s = max(1e-3, float(s))
     lo = int(math.floor((v0 - phase) / s)) * s + phase
     hi = int(math.ceil((v1 - phase) / s)) * s + phase
-    return max(0, min(limit, lo)), max(0, min(limit, hi))
+    return max(0, min(limit, int(lo))), max(0, min(limit, int(hi)))
 
 
-def mask_to_boxes(mask: np.ndarray, s: int = 1, phase_x: int = 0, phase_y: int = 0,
+def mask_to_boxes(mask: np.ndarray, s: float = 1, phase_x: float = 0, phase_y: float = 0,
                   expand: int = 0, min_area: int = 0, max_regions: int = 16):
     """连通域 -> 块对齐、可外扩的矩形框列表（按面积降序）。"""
     m = (np.asarray(mask) > 0.5)
@@ -322,7 +417,7 @@ def mask_to_boxes(mask: np.ndarray, s: int = 1, phase_x: int = 0, phase_y: int =
         x0, x1 = _align_to_grid(x0, x1, s, phase_x, w)
         y0, y1 = _align_to_grid(y0, y1, s, phase_y, h)
         # 多留半格：低对比块常被判据漏掉，宁可多盖一点再羽化回去
-        pad = int(expand) + int(s) // 2
+        pad = int(expand) + int(round(float(s))) // 2
         x0, y0 = x0 - pad, y0 - pad
         x1, y1 = x1 + pad, y1 + pad
         x0, x1 = _align_to_grid(max(0, x0), min(w, x1), s, phase_x, w)
@@ -390,19 +485,22 @@ def _validate_box(gray, box, s, recon, gridness):
     if float((g >= 0.45).mean()) < 0.30:
         return False
     patch = gray[y0:y1, x0:x1]
+    sh = max(1, int(round(float(s))))
     step = 0.0
-    if patch.shape[1] > s:
-        step = float(np.abs(patch[:, s:] - patch[:, :-s]).mean())
-    if patch.shape[0] > s:
-        step = max(step, float(np.abs(patch[s:, :] - patch[:-s, :]).mean()))
+    if patch.shape[1] > sh:
+        step = float(np.abs(patch[:, sh:] - patch[:, :-sh]).mean())
+    if patch.shape[0] > sh:
+        step = max(step, float(np.abs(patch[sh:, :] - patch[:-sh, :]).mean()))
     return step >= 0.03
 
 
-def build_mask(gray: np.ndarray, s: int, phase_x: int, phase_y: int, sensitivity: float = 0.5,
+def build_mask(gray: np.ndarray, s: float, phase_x: float, phase_y: float, sensitivity: float = 0.5,
                min_area: int = 64, expand: int = 8, max_regions: int = 16):
     """按已估计的网格生成蒙版与框。"""
     gray = np.asarray(gray, dtype=np.float32)
     h, w = gray.shape[:2]
+    if float(s) < 2.0:
+        return np.zeros((h, w), dtype=np.float32), []
     thr = float(np.clip(0.80 - 0.38 * float(sensitivity), 0.34, 0.85))
 
     gridness, total, resid = _maps(gray, s, phase_x, phase_y)
