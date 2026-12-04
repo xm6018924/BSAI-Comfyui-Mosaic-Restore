@@ -491,7 +491,12 @@ def _validate_box(gray, box, s, recon, gridness):
         step = float(np.abs(patch[:, sh:] - patch[:, :-sh]).mean())
     if patch.shape[0] > sh:
         step = max(step, float(np.abs(patch[sh:, :] - patch[:-sh, :]).mean()))
-    return step >= 0.03
+    if step < 0.03:
+        return False
+    # 整块重建后的“块颜色离散度”：纯白边/纯色平涂的块几乎一样，码区不会
+    if float(np.std(recon[y0:y1, x0:x1])) < 0.020:
+        return False
+    return True
 
 
 def build_mask(gray: np.ndarray, s: float, phase_x: float, phase_y: float, sensitivity: float = 0.5,
@@ -510,7 +515,24 @@ def build_mask(gray: np.ndarray, s: float, phase_x: float, phase_y: float, sensi
     boxes = mask_to_boxes(m, s=s, phase_x=phase_x, phase_y=phase_y,
                           expand=expand, min_area=min_area, max_regions=max_regions * 2)
     recon = _block_recon(gray, s, phase_x, phase_y)
-    boxes = [b for b in boxes if _validate_box(gray, b, s, recon, gridness)]
+
+    def _box_ok(b) -> bool:
+        x0, y0, x1, y1 = b
+        bw, bh = x1 - x0, y1 - y0
+        # 至少 2.5 个格：“一片码区”不可能只有一条单格带
+        if min(bw, bh) < 2.5 * float(s):
+            return False
+        # 大面积误判（白边环、整幅平涂）没有意义，也绝不该整块重画；
+        # 整幅马赛克是合法目标，但它必须被蒙版真正填满
+        fill = float(m[y0:y1, x0:x1].mean())
+        if float(bw * bh) > 0.60 * float(h * w) and fill < 0.45:
+            return False
+        # 蒙版必须真的填满框：白边/纯色框是“细环”，填充率极低
+        if fill < 0.18:
+            return False
+        return _validate_box(gray, b, s, recon, gridness)
+
+    boxes = [b for b in boxes if _box_ok(b)]
     # 校验通过后再合并：低对比方块会让同一片码区断成几段，合并后回贴更完整
     boxes = _merge_boxes(boxes, s)
     boxes.sort(key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True)
@@ -521,34 +543,61 @@ def build_mask(gray: np.ndarray, s: float, phase_x: float, phase_y: float, sensi
     return mask_from_boxes((h, w), boxes), boxes
 
 
-def detect(gray: np.ndarray, sensitivity: float = 0.5, block_size: int = 0,
+def detect(gray, sensitivity: float = 0.5, block_size: int = 0,
            min_area: int = 64, expand: int = 8, max_regions: int = 16):
-    """一步到位：估网格 -> 建蒙版。返回 dict(scale, phase, confidence, mask, boxes)。"""
-    gray = np.asarray(gray, dtype=np.float32)
-    h, w = gray.shape[:2]
-    info = estimate_grid(gray, block_size=block_size)
+    """一步到位：先跑“量化小块+点阵”检测（判旋转/纯色量化），失败再退回 ACF 周期法。
+
+    参数 `gray` 允许是 (H,W,3) 的 RGB 或 (H,W) 的灰度；RGB 才能识别“只有颜色被
+    量化”的马赛克。
+    """
+    img = np.asarray(gray, dtype=np.float32)
+    if img.ndim == 3:
+        gray2d = img[..., :3].mean(axis=2) if img.shape[2] >= 3 else img[..., 0]
+    else:
+        gray2d = img
+
     empty = {
         "scale": 0, "phase_x": 0, "phase_y": 0,
-        "confidence": float(info["confidence"]),
-        "mask": np.zeros((h, w), dtype=np.float32),
+        "confidence": 0.0,
+        "mask": np.zeros(gray2d.shape, dtype=np.float32),
         "boxes": [],
-        "per_scale": info.get("per_scale", {}),
+        "per_scale": {},
     }
-    if info["confidence"] < MIN_CONFIDENCE or info["scale"] <= 0:
-        return empty
 
-    # 先用“合格区域”把真实块尺寸定下来（约数消歧），再建最终蒙版
+    # ---- 引擎 B：ACF 周期法（轴对齐、压缩噪声大的码区，精度最高）----
+    h, w = gray2d.shape[:2]
+    info = estimate_grid(gray2d, block_size=block_size)
+    empty["confidence"] = float(info["confidence"])
+    empty["per_scale"] = info.get("per_scale", {})
+    if info["confidence"] >= MIN_CONFIDENCE and info["scale"] > 0:
+        # 先用“合格区域”把真实块尺寸定下来（约数消歧），再建最终蒙版
+        if not block_size:
+            q, _, _, _ = _qualified_mask(gray2d, info["scale"], info["phase_x"], info["phase_y"])
+            if float(q.sum()) >= float(min_area):
+                info = refine_scale(gray2d, info, q.astype(np.float32))
+        mask, boxes = build_mask(gray2d, info["scale"], info["phase_x"], info["phase_y"],
+                                 sensitivity=sensitivity, min_area=min_area,
+                                 expand=expand, max_regions=max_regions)
+        if boxes:
+            info["mask"] = mask
+            info["boxes"] = boxes
+            info["engine"] = "grid"
+            return info
+
+    # ---- 引擎 A：量化小块 + 点阵拟合（旋转无关、能认纯色量化码区）----
+    # ACF 找不到（或找到的框被“白边/平涂”校验打回）时才走这里：
+    # 轴对齐的码区交给 B 更准，B 失效的旋转/纯色码区由 A 兜底。
     if not block_size:
-        q, _, _, _ = _qualified_mask(gray, info["scale"], info["phase_x"], info["phase_y"])
-        if float(q.sum()) >= float(min_area):
-            info = refine_scale(gray, info, q.astype(np.float32))
+        try:
+            from .blocky import detect_blocky
+            rb = detect_blocky(img, sensitivity=sensitivity, min_area=min_area,
+                               expand=expand, max_regions=max_regions)
+        except Exception:
+            rb = None
+        if rb and rb.get("boxes") and float(rb.get("confidence", 0.0)) >= 0.5:
+            rb["per_scale"] = {}
+            rb["phase_x"] = 0.0
+            rb["phase_y"] = 0.0
+            return rb
+    return empty
 
-    mask, boxes = build_mask(gray, info["scale"], info["phase_x"], info["phase_y"],
-                             sensitivity=sensitivity, min_area=min_area,
-                             expand=expand, max_regions=max_regions)
-    if not boxes:
-        return empty
-
-    info["mask"] = mask
-    info["boxes"] = boxes
-    return info

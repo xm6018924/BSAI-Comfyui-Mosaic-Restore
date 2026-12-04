@@ -95,13 +95,14 @@ def detect_batch(images, sensitivity=0.5, block_size=0, scope="first_frame",
 
     def _detect_one(idx):
         im = images[idx]
-        gray = to_gray(im)
+        # 传 RGB：有一部分马赛克只在色度上被量化，只看亮度会漏
+        rgb = im[..., :3] if im.ndim == 3 and im.shape[2] >= 3 else im
         t0 = time.time()
-        d = detect(gray, sensitivity=sensitivity, block_size=block_size,
+        d = detect(rgb, sensitivity=sensitivity, block_size=block_size,
                    min_area=min_area, expand=expand, max_regions=max_regions)
         d["source"] = "auto"
         d["ms"] = int((time.time() - t0) * 1000)
-        d["shape"] = gray.shape
+        d["shape"] = d["mask"].shape
         return d
 
     scope = (scope or "first_frame").lower()
